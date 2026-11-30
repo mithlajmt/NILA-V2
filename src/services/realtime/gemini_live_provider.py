@@ -83,12 +83,36 @@ class GeminiLiveProvider:
         self.mic_device_index = self._find_audio_device(is_input=True)
         self.speaker_device_index = self._find_audio_device(is_input=False)
 
+    def _is_device_compatible(self, device, is_input: bool = True) -> bool:
+        """Check whether an audio device supports the required stream parameters."""
+        try:
+            if is_input:
+                sd.check_input_settings(
+                    device=device,
+                    samplerate=self.input_rate,
+                    channels=self.channels,
+                    dtype='int16'
+                )
+            else:
+                playback_rate = int(self.output_rate * self.speed_ratio)
+                sd.check_output_settings(
+                    device=device,
+                    samplerate=playback_rate,
+                    channels=self.channels,
+                    dtype='int16'
+                )
+            return True
+        except Exception:
+            return False
+
     def _find_audio_device(self, is_input: bool = True):
         """
         Audio Device Selector:
-        - Microphone (is_input=True): Uses the active HD camera microphone (Device 0).
-        - Speaker (is_input=False): Uses PulseAudio ('pulse' / USB soundcard) for robot voice playback.
+        - Prefers PipeWire/PulseAudio ('pulse' / 'default') so sample-rate conversion
+          (16kHz input / 24kHz output) and USB/Bluetooth routing work reliably even
+          when ALSA device indices shift or raw hardware only supports 44.1/48kHz.
         """
+        role = "Microphone" if is_input else "Speaker"
         try:
             devices = sd.query_devices()
             preferred_name = getattr(self.settings, "AUDIO_DEVICE_NAME", "") or ""
@@ -98,27 +122,35 @@ class GeminiLiveProvider:
                 for idx, dev in enumerate(devices):
                     channels = dev['max_input_channels'] if is_input else dev['max_output_channels']
                     if channels > 0 and preferred_name.lower() in dev['name'].lower():
-                        role = "Microphone" if is_input else "Speaker"
-                        self.logger.info(f"🎯 Matched preferred {role}: Device {idx} ({dev['name']})")
-                        return idx
+                        if self._is_device_compatible(idx, is_input):
+                            self.logger.info(f"🎯 Matched preferred {role}: Device {idx} ({dev['name']})")
+                            return idx
 
+            # 2. Prefer 'pulse' or 'default' so PipeWire/PulseAudio handles resampling and routing
+            for virtual_dev in ("pulse", "default"):
+                if self._is_device_compatible(virtual_dev, is_input):
+                    icon = "🎤" if is_input else "🔊"
+                    self.logger.info(f"{icon} Selected {role}: '{virtual_dev}' (PipeWire/PulseAudio)")
+                    return virtual_dev
+
+            # 3. Fallback to any compatible hardware device
             if is_input:
-                # Select the HD Camera microphone (Device 0) where the user actually speaks
                 for idx, dev in enumerate(devices):
-                    if dev['max_input_channels'] > 0 and "camera" in dev['name'].lower():
+                    if dev['max_input_channels'] > 0 and "camera" in dev['name'].lower() and self._is_device_compatible(idx, True):
                         self.logger.info(f"🎤 Selected Microphone: Device {idx} ({dev['name']})")
                         return idx
-                return 0
-            else:
-                # Select the USB soundcard / pulse speaker for speech playback
-                for idx, dev in enumerate(devices):
-                    if dev['max_output_channels'] > 0 and dev['name'].lower().startswith("pulse"):
-                        self.logger.info(f"🔊 Selected Speaker: Device {idx} ({dev['name']})")
-                        return idx
-                return "pulse"
+
+            for idx, dev in enumerate(devices):
+                channels = dev['max_input_channels'] if is_input else dev['max_output_channels']
+                if channels > 0 and self._is_device_compatible(idx, is_input):
+                    icon = "🎤" if is_input else "🔊"
+                    self.logger.info(f"{icon} Selected fallback {role}: Device {idx} ({dev['name']})")
+                    return idx
+
+            return "default"
         except Exception as e:
             self.logger.warning(f"Error querying audio devices: {e}")
-            return 0 if is_input else "pulse"
+            return "default"
 
     def _apply_robotic_voice_filter(self, audio_np: np.ndarray) -> np.ndarray:
         """
@@ -264,22 +296,33 @@ class GeminiLiveProvider:
         audio_queue = asyncio.Queue(maxsize=100)
         playback_queue = asyncio.Queue(maxsize=200)
 
-        # Noise calibration over 1 second (runs on first startup only)
+        # Refresh audio device routing on every session start (handles USB hotplug / index shifts)
+        prev_mic = self.mic_device_index
+        self.mic_device_index = self._find_audio_device(is_input=True)
+        self.speaker_device_index = self._find_audio_device(is_input=False)
+        if prev_mic != self.mic_device_index:
+            self.calibrated_threshold = None
+
+        # Noise calibration over 1 second (runs on first startup or mic device change)
         if self.calibrated_threshold is None:
             noise_samples = []
             def calibrate_callback(indata, frames, time_info, status):
                 rms = self._calculate_rms(indata.tobytes())
                 noise_samples.append(rms)
 
-            with sd.InputStream(device=self.mic_device_index, samplerate=self.input_rate, channels=self.channels, dtype='int16', callback=calibrate_callback, blocksize=self.chunk_size):
-                await asyncio.sleep(1.0)
+            try:
+                with sd.InputStream(device=self.mic_device_index, samplerate=self.input_rate, channels=self.channels, dtype='int16', callback=calibrate_callback, blocksize=self.chunk_size):
+                    await asyncio.sleep(1.0)
 
-            avg_noise = sum(noise_samples) / max(1, len(noise_samples))
-            if avg_noise < 40:
-                self.calibrated_threshold = max(35, int(avg_noise * 1.8 + 20))
-            else:
-                self.calibrated_threshold = max(self.default_threshold, int(avg_noise * 1.5 + 30))
-            self.logger.info(f"✅ Noise Calibration Complete! Baseline: {int(avg_noise)} | Speech Threshold: {self.calibrated_threshold}")
+                avg_noise = sum(noise_samples) / max(1, len(noise_samples))
+                if avg_noise < 40:
+                    self.calibrated_threshold = max(35, int(avg_noise * 1.8 + 20))
+                else:
+                    self.calibrated_threshold = max(self.default_threshold, int(avg_noise * 1.5 + 30))
+                self.logger.info(f"✅ Noise Calibration Complete! Baseline: {int(avg_noise)} | Speech Threshold: {self.calibrated_threshold}")
+            except Exception as cal_err:
+                self.calibrated_threshold = self.default_threshold
+                self.logger.warning(f"⚠️ Noise calibration failed on {self.mic_device_index!r}: {cal_err}. Using default threshold {self.calibrated_threshold}.")
 
         speech_threshold = self.calibrated_threshold
 
@@ -368,70 +411,74 @@ class GeminiLiveProvider:
                     silence_count = 0
                     turn_pcm_data = bytearray()
 
-                    with sd.InputStream(
-                        device=self.mic_device_index,
-                        samplerate=self.input_rate,
-                        channels=self.channels,
-                        dtype='int16',
-                        callback=mic_callback,
-                        blocksize=self.chunk_size
-                    ):
-                        while self.is_running:
-                            pcm_bytes = await audio_queue.get()
-                            if not self.is_recording_allowed or self.is_speaking:
-                                self.user_speaking = False
-                                consecutive_speech_chunks = 0
-                                silence_count = 0
-                                turn_pcm_data.clear()
-                                continue
-
-                            rms = self._calculate_rms(pcm_bytes)
-                            if rms >= speech_threshold:
-                                self.last_activity_time = time.time()
-                                consecutive_speech_chunks += 1
-                                silence_count = 0
-                                turn_pcm_data.extend(pcm_bytes)
-
-                                if consecutive_speech_chunks >= self.min_speech_chunks and not self.user_speaking:
-                                    self.user_speaking = True
-                                    print(f"\n🎤 [LISTENING...] Speech detected! (Volume RMS: {int(rms)} > Threshold: {speech_threshold})", flush=True)
-                            else:
-                                if self.user_speaking:
-                                    silence_count += 1
-                                    turn_pcm_data.extend(pcm_bytes)
-                                    if silence_count >= self.trailing_silence_limit:
-                                        self.user_speaking = False
-                                        consecutive_speech_chunks = 0
-                                        silence_count = 0
-
-                                        if len(turn_pcm_data) > 0:
-                                            self.last_activity_time = time.time()
-                                            pcm_payload = bytes(turn_pcm_data)
-                                            turn_pcm_data.clear()
-
-                                            self.logger.info(f"🗣️ [USER SPOKE] User finished speaking! ({len(pcm_payload)} bytes audio sent)")
-                                            print("\n" + "="*60)
-                                            print(f"🎤 [USER VOICE RECORDED]: Sent {len(pcm_payload)} bytes audio to Gemini")
-                                            print("="*60)
-
-                                            # Immediately lock recording while waiting for Gemini to think and respond
-                                            self.is_recording_allowed = False
-                                            self._jaw_turn_id += 1
-                                            while not audio_queue.empty():
-                                                try:
-                                                    audio_queue.get_nowait()
-                                                except asyncio.QueueEmpty:
-                                                    break
-
-                                            turn_content = types.Content(
-                                                role="user",
-                                                parts=[types.Part.from_bytes(data=pcm_payload, mime_type="audio/pcm")]
-                                            )
-                                            await self.event_bus.publish(STTTranscriptEvent(text="🗣️ Spoken voice input (Real-time Audio)"))
-                                            await session.send_client_content(turns=[turn_content], turn_complete=True)
-                                else:
+                    try:
+                        with sd.InputStream(
+                            device=self.mic_device_index,
+                            samplerate=self.input_rate,
+                            channels=self.channels,
+                            dtype='int16',
+                            callback=mic_callback,
+                            blocksize=self.chunk_size
+                        ):
+                            while self.is_running:
+                                pcm_bytes = await audio_queue.get()
+                                if not self.is_recording_allowed or self.is_speaking:
+                                    self.user_speaking = False
                                     consecutive_speech_chunks = 0
+                                    silence_count = 0
                                     turn_pcm_data.clear()
+                                    continue
+
+                                rms = self._calculate_rms(pcm_bytes)
+                                if rms >= speech_threshold:
+                                    self.last_activity_time = time.time()
+                                    consecutive_speech_chunks += 1
+                                    silence_count = 0
+                                    turn_pcm_data.extend(pcm_bytes)
+
+                                    if consecutive_speech_chunks >= self.min_speech_chunks and not self.user_speaking:
+                                        self.user_speaking = True
+                                        print(f"\n🎤 [LISTENING...] Speech detected! (Volume RMS: {int(rms)} > Threshold: {speech_threshold})", flush=True)
+                                else:
+                                    if self.user_speaking:
+                                        silence_count += 1
+                                        turn_pcm_data.extend(pcm_bytes)
+                                        if silence_count >= self.trailing_silence_limit:
+                                            self.user_speaking = False
+                                            consecutive_speech_chunks = 0
+                                            silence_count = 0
+
+                                            if len(turn_pcm_data) > 0:
+                                                self.last_activity_time = time.time()
+                                                pcm_payload = bytes(turn_pcm_data)
+                                                turn_pcm_data.clear()
+
+                                                self.logger.info(f"🗣️ [USER SPOKE] User finished speaking! ({len(pcm_payload)} bytes audio sent)")
+                                                print("\n" + "="*60)
+                                                print(f"🎤 [USER VOICE RECORDED]: Sent {len(pcm_payload)} bytes audio to Gemini")
+                                                print("="*60)
+
+                                                # Immediately lock recording while waiting for Gemini to think and respond
+                                                self.is_recording_allowed = False
+                                                self._jaw_turn_id += 1
+                                                while not audio_queue.empty():
+                                                    try:
+                                                        audio_queue.get_nowait()
+                                                    except asyncio.QueueEmpty:
+                                                        break
+
+                                                turn_content = types.Content(
+                                                    role="user",
+                                                    parts=[types.Part.from_bytes(data=pcm_payload, mime_type="audio/pcm")]
+                                                )
+                                                await self.event_bus.publish(STTTranscriptEvent(text="🗣️ Spoken voice input (Real-time Audio)"))
+                                                await session.send_client_content(turns=[turn_content], turn_complete=True)
+                                    else:
+                                        consecutive_speech_chunks = 0
+                                        turn_pcm_data.clear()
+                    except Exception as mic_err:
+                        self.logger.error(f"❌ Microphone input stream error ({self.mic_device_index!r}): {mic_err}")
+                        raise
 
                 async def receive_response_audio():
                     current_model_text = []
@@ -646,10 +693,10 @@ class GeminiLiveProvider:
                                 self.is_recording_allowed = True
 
                 tasks = [
-                    asyncio.create_task(send_mic_audio()),
-                    asyncio.create_task(receive_response_audio()),
-                    asyncio.create_task(session_watchdog()),
-                    asyncio.create_task(idle_silence_watchdog())
+                    asyncio.create_task(send_mic_audio(), name="send_mic_audio"),
+                    asyncio.create_task(receive_response_audio(), name="receive_response_audio"),
+                    asyncio.create_task(session_watchdog(), name="session_watchdog"),
+                    asyncio.create_task(idle_silence_watchdog(), name="idle_silence_watchdog")
                 ]
 
                 try:
@@ -658,7 +705,9 @@ class GeminiLiveProvider:
                         if not t.cancelled():
                             exc = t.exception()
                             if exc:
-                                self.logger.debug(f"Task completed with status: {exc}")
+                                self.logger.error(f"❌ Gemini Live task '{t.get_name()}' failed: {exc}", exc_info=exc)
+                            else:
+                                self.logger.info(f"ℹ️ Gemini Live task '{t.get_name()}' completed.")
                     for p in pending:
                         p.cancel()
                     await asyncio.gather(*pending, return_exceptions=True)
