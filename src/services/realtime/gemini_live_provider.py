@@ -17,6 +17,7 @@ import os
 import time
 import math
 import struct
+import random
 import numpy as np
 import sounddevice as sd
 import logging
@@ -72,6 +73,11 @@ class GeminiLiveProvider:
         self.player_worker_alive = False
         self.jaw_sync_delay = float(getattr(settings, "JAW_SYNC_DELAY", 1.2))
         self._jaw_turn_id = 0
+
+        # Idle Silence Greeting
+        self.enable_idle_greeting = getattr(settings, "GEMINI_LIVE_ENABLE_IDLE_GREETING", True)
+        self.idle_greeting_timeout = float(getattr(settings, "GEMINI_LIVE_IDLE_TIMEOUT", 30.0))
+        self.last_activity_time = time.time()
 
         # Smart Hardware Audio Device Detection (Strictly bypass webcam mics)
         self.mic_device_index = self._find_audio_device(is_input=True)
@@ -381,6 +387,7 @@ class GeminiLiveProvider:
 
                             rms = self._calculate_rms(pcm_bytes)
                             if rms >= speech_threshold:
+                                self.last_activity_time = time.time()
                                 consecutive_speech_chunks += 1
                                 silence_count = 0
                                 turn_pcm_data.extend(pcm_bytes)
@@ -398,6 +405,7 @@ class GeminiLiveProvider:
                                         silence_count = 0
 
                                         if len(turn_pcm_data) > 0:
+                                            self.last_activity_time = time.time()
                                             pcm_payload = bytes(turn_pcm_data)
                                             turn_pcm_data.clear()
 
@@ -541,6 +549,7 @@ class GeminiLiveProvider:
                                     self.is_speaking = False
                                     self.filter_phase = 0.0
                                     self.is_recording_allowed = True
+                                    self.last_activity_time = time.time()
                                     self.logger.info("🎤 Listening re-enabled for user input")
                                     break
                         except Exception as rx_err:
@@ -552,7 +561,8 @@ class GeminiLiveProvider:
                     try:
                         self.has_greeted_on_boot = True
                         self.is_recording_allowed = False
-                        greeting_prompt = "Hello! Welcome the doctors and visitors to IMACON 2026 in 1 short, warm, professional sentence as Torres, built by Robuverse."
+                        self.last_activity_time = time.time()
+                        greeting_prompt = "Say a warm, friendly, slightly playful college-campus welcome in 1 or 2 short sentences as TORRES, built by Robuverse: 'Hey everyone! I'm Torres, a humanoid robot built by Robuverse, and I'm super glad to be at your college program today—come say hi!'"
                         initial_turn = types.Content(
                             role="user",
                             parts=[types.Part.from_text(text=greeting_prompt)]
@@ -561,9 +571,11 @@ class GeminiLiveProvider:
                     except Exception as ge:
                         self.logger.warning(f"Could not send startup greeting: {ge}")
                         self.is_recording_allowed = True
+                        self.last_activity_time = time.time()
                 else:
                     # 100% Silent background reconnect: do not send any greeting turn
                     self.is_recording_allowed = True
+                    self.last_activity_time = time.time()
                     self.logger.info("🤫 Silent background reconnect active. Listening for user input...")
 
                 session_start_time = time.time()
@@ -582,10 +594,62 @@ class GeminiLiveProvider:
                                 self.logger.info("🔄 Proactively refreshing Gemini Live session (8-min lease renewal)...")
                                 break
 
+                async def idle_silence_watchdog():
+                    """
+                    Proactively prompt visitors when continuous silence is detected.
+                    Greets incoming students, faculty, and guests at the college program.
+                    Rotates through diverse English and Malayalam/Manglish prompts.
+                    """
+                    if not self.enable_idle_greeting:
+                        return
+
+                    idle_prompts = [
+                        "Speak directly as TORRES in 1 or 2 friendly sentences: 'Hey there! I'm Torres, a humanoid robot built by Robuverse in Kozhikode. Feel free to walk up and chat with me!'",
+                        "Speak directly as TORRES in 1 or 2 friendly sentences with a light robot touch: 'Welcome to the college program, everyone! I don't need coffee or attendance, so I'm wide awake and ready to talk robotics, AI, or anything on your mind.'",
+                        "Speak directly as TORRES in friendly conversational Malayalam: 'ഹലോ എല്ലാവർക്കും നമസ്കാരം! ഞാൻ ടോറസ്, റോബുവേഴ്സ് നിർമ്മിച്ച ഒരു ഹ്യൂമനോയിഡ് റോബോട്ടാണ്. നിങ്ങളുടെ കോളേജ് പ്രോഗ്രാമിൽ എല്ലാവരെയും കാണാൻ കഴിഞ്ഞതിൽ വലിയ സന്തോഷം!'",
+                        "Speak directly as TORRES in 1 or 2 engaging sentences: 'Hi guys! Got any questions about how a humanoid robot works, or just want to test my Malayalam? Come on over and say hello!'",
+                        "Speak directly as TORRES in friendly Manglish / Malayalam: 'ഹേയ് ഫ്രണ്ട്സ്! കോളേജ് വൈബ് ഒക്കെ അടിപൊളിയാണല്ലോ. എന്റെ അടുത്ത് വന്ന് ഒന്ന് സംസാരിച്ചു നോക്കൂ, എനിക്ക് ബോറടിക്കണ്ടല്ലോ!'",
+                        "Speak directly as TORRES in 1 or 2 warm sentences: 'Hello everyone! I'm Torres from Robuverse. Whether it's tech, AI, or just a quick hello, my mic is open whenever you're ready!'",
+                        "Speak directly as TORRES in casual Kerala Malayalam: 'ഹലോ! ഞാൻ കോഴിക്കോട് നിന്നുള്ള ടോറസ് ആണ്. റോബോട്ടിക്സിനെക്കുറിച്ചോ എ.ഐയെക്കുറിച്ചോ എന്തെങ്കിലും ചോദിക്കാനുണ്ടെങ്കിൽ ധൈര്യമായി ചോദിച്ചോളൂ!'",
+                        "Speak directly as TORRES in 1 or 2 lighthearted sentences: 'Standing around looking cool is fun, but chatting with students is way better. Come say hi and let's talk!'"
+                    ]
+                    prompt_index = 0
+
+                    while self.is_running:
+                        await asyncio.sleep(1.0)
+                        if self.is_speaking or self.user_speaking or not self.is_recording_allowed:
+                            continue
+
+                        silence_duration = time.time() - self.last_activity_time
+                        if silence_duration >= self.idle_greeting_timeout:
+                            if not audio_queue.empty() or not playback_queue.empty():
+                                continue
+
+                            selected_prompt = idle_prompts[prompt_index]
+                            prompt_index = (prompt_index + 1) % len(idle_prompts)
+
+                            self.logger.info(
+                                f"⏳ Silence detected for {int(silence_duration)}s. "
+                                f"Triggering proactive college greeting [Variant {prompt_index}/{len(idle_prompts)}]..."
+                            )
+                            self.last_activity_time = time.time()
+
+                            try:
+                                self.is_recording_allowed = False
+                                idle_turn = types.Content(
+                                    role="user",
+                                    parts=[types.Part.from_text(text=selected_prompt)]
+                                )
+                                await session.send_client_content(turns=[idle_turn], turn_complete=True)
+                            except Exception as e:
+                                self.logger.warning(f"⚠️ Failed to send idle greeting to Gemini Live: {e}")
+                                self.is_recording_allowed = True
+
                 tasks = [
                     asyncio.create_task(send_mic_audio()),
                     asyncio.create_task(receive_response_audio()),
-                    asyncio.create_task(session_watchdog())
+                    asyncio.create_task(session_watchdog()),
+                    asyncio.create_task(idle_silence_watchdog())
                 ]
 
                 try:

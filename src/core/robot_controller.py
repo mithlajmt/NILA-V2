@@ -1,6 +1,7 @@
 import asyncio
 import logging
 import time
+import random
 import signal
 from typing import Optional
 from src.services.tts.tts_service import TTSService
@@ -197,11 +198,20 @@ class RobotController:
                     consecutive_failures += 1
                     self.runtime.transition_to(NilaState.IDLE, reason="No speech detected")
                     
+                    idle_prompts = [
+                        "Hey there! I'm Torres, a humanoid robot built by Robuverse. Welcome to the college program—feel free to come say hi!",
+                        "Hi everyone! I don't need campus coffee to stay awake, so come over and chat with me anytime!",
+                        "ഹലോ എല്ലാവർക്കും നമസ്കാരം! ഞാൻ ടോറസ്, റോബുവേഴ്സ് നിർമ്മിച്ച ഹ്യൂമനോയിഡ് റോബോട്ടാണ്. കോളേജ് പ്രോഗ്രാമിലേക്ക് സ്വാഗതം!",
+                        "Got questions about robotics, AI, or just want to test my Malayalam? My mic is ready whenever you are!",
+                        "ഹേയ് ഫ്രണ്ട്സ്! കോളേജ് വൈബ് ഒക്കെ അടിപൊളിയാണല്ലോ. എന്റെ അടുത്ത് വന്ന് ഒന്ന് സംസാരിച്ചു നോക്കൂ!"
+                    ]
+                    await self.text_to_speech.speak(random.choice(idle_prompts))
+                    
                     if consecutive_failures >= max_consecutive_failures:
                         print(f"\n⚠️ {consecutive_failures} consecutive failures. Check microphone!")
                         consecutive_failures = 0
                     else:
-                        print("⚠️ No speech detected. Try again!")
+                        print("⚠️ No speech detected. Prompted visitor.")
                 
                 # Small delay between attempts
                 await asyncio.sleep(0.3)
@@ -342,7 +352,7 @@ class RobotController:
     
     async def _speak_greeting(self):
         """Speak initial greeting"""
-        greeting = "Hello and welcome to IMACON 2026. I am Torres, a humanoid robot built by Robuverse."
+        greeting = "Hey everyone! I'm Torres, a humanoid robot built by Robuverse, and I'm happy to be here at your college program today!"
         
         self.logger.info(f"Speaking: {greeting}")
         await self.text_to_speech.speak(greeting)
